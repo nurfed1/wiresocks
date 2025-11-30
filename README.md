@@ -14,57 +14,151 @@ The intention is to facilitate tooling on Windows and MacOS that ignore things l
 
 ## Usage
 
-A `docker-compose` has been provided to setup both the tun2socks and wireguard.
+### Basic Setup (wiresocks + CoreDNS only)
 
-Copy the example `.env.example` file to `.env` and tweak the values as needed (it should have enough documentation to know what each value is for). Then, start the stack with:
-
-```bash
-docker-compose up -d
-```
-
-You can view the logs from tun2socks to check what is being proxied and errors with:
+Copy `.env` and configure it for your environment:
 
 ```bash
-docker-compose logs -f
+# Edit .env with your proxy and target network configuration
+vim .env
 ```
 
-The docker-compose will also setup wireguard and you should be able to find the peer config you want to use in the `./config/peer*` directories (depending on how many peers you configured). Grab that and import it into your client where you want to proxy communications from.
+Start the core services (wiresocks + CoreDNS):
 
-**Note:** In some cases it may be useful to add the `PersistentKeepalive = 2` directive in the `[peer]` section if you experience random timeouts.
+```bash
+docker compose up -d
+```
 
-Now all traffic should be forced through the SOCKS proxy without hastle for the networks you want to reach, together with DNS.
+This gives you:
+- **wiresocks**: TUN interface routing specific networks through a SOCKS proxy
+- **CoreDNS**: DNS server with per-domain forwarding
 
-### DNS
+You can now point any client to use this setup via:
+- Routes: Configure your client to route `TARGET_ROUTES` through the Docker host
+- DNS: Set DNS to the Docker host IP
 
-For DNS we leverage CoreDNS to translate DNS requests for a specific domain and forward them using a TCP lookup. This effectivly gets us DNS through the SOCKS tunnel.
+### With WireGuard (optional)
+
+To add WireGuard VPN access, start with the `wireguard` profile:
+
+```bash
+docker compose --profile wireguard up -d
+```
+
+WireGuard peer configs will be generated in `./config/peer*` directories. Import these into your WireGuard client.
+
+**Note:** Add `PersistentKeepalive = 25` to the `[Peer]` section if you experience random timeouts.
+
+### With Attack Tools (optional)
+
+To include a container with pre-installed attack tools:
+
+```bash
+docker compose --profile attacker up -d
+docker exec -it attacker bash
+```
+
+### All Services
+
+```bash
+docker compose --profile wireguard --profile attacker up -d
+```
+
+### Logs
+
+View logs from tun2socks to check what is being proxied:
+
+```bash
+docker compose logs -f wiresocks
+```
+
+View CoreDNS query logs:
+
+```bash
+docker compose logs -f coredns
+```
+
+### DNS Configuration
+
+CoreDNS forwards DNS queries for specific domains to designated DNS servers. Configure in `.env`:
+
+```bash
+# Single DNS server per domain
+DNS_MAP=crimson7labs.local:10.75.20.3,contoso.local:10.75.30.5
+
+# Multiple DNS servers per domain (failover)
+DNS_MAP=crimson7labs.local:10.75.20.3:10.75.20.4,contoso.local:10.75.30.5
+```
+
+Queries for unlisted domains use the container's default DNS (`/etc/resolv.conf`).
 
 ## Technical Details
 
-Below is some more technical information about the containers used in the docker-compose.yml file.
+### Architecture
 
-### Information about the tun2socks docker (wiresocks)
-
-The wiresocks service runs a docker image with `--cap-add=NET_ADMIN --sysctl="net.ipv4.ip_forward=1" --device=/dev/net/tun:/dev/net/tun` flags to allow the container to create a tun interface as well as set routes for it.
-
-You specify the socks proxy using the `PROXY` environment variable, make sure your docker can reach that proxy. It the same as the `-e` flag given to `tun2socks`.
-
-```text
--e PROXY=socks5://socksaddress:1080
+```
+┌─────────────────────────────────────────────────┐
+│              wiresocks container                │
+│  ┌──────────┐  ┌──────────┐  ┌──────────────┐  │
+│  │tun2socks │  │ CoreDNS  │  │  WireGuard   │  │
+│  │          │  │          │  │  (optional)  │  │
+│  │  (TUN)   │  │  (DNS)   │  │              │  │
+│  └──────────┘  └──────────┘  └──────────────┘  │
+│       │             │                │          │
+│       └─────────────┴────────────────┘          │
+│          shared network namespace               │
+└─────────────────────────────────────────────────┘
+                      │
+                      ▼
+              SOCKS5 Proxy
 ```
 
-You can also specify which ranges you want to have redirected to the socks proxy by providing a `TUN_INCLUDED_ROUTES` environment variable:
+### Container Services
 
-```text
--e TUN_INCLUDED_ROUTES=192.168.165.0/24
+#### 1. wiresocks (tun2socks)
+- Creates TUN interface with `NET_ADMIN` capability
+- Routes `TARGET_ROUTES` through SOCKS proxy
+- All other containers share this network namespace via `network_mode: container:wiresocks`
+
+**Key environment variables:**
+- `PROXY_ADDRESS`: SOCKS proxy URI (e.g., `socks5://host.docker.internal:1080`)
+- `TUN_INCLUDED_ROUTES`: Comma-separated network ranges to route through TUN
+
+#### 2. CoreDNS
+- Standalone DNS server (shares wiresocks network namespace)
+- Per-domain DNS forwarding with failover support
+- Configured via `DNS_MAP` environment variable
+- Listens on `127.0.0.1:53` (available to all containers sharing the namespace)
+
+#### 3. WireGuard (optional)
+- Provides VPN access to the proxied network
+- Shares wiresocks network namespace
+- Enabled via `--profile wireguard`
+- Configs generated in `./config/peer*`
+
+#### 4. Attacker (optional)
+- Pre-configured tools container
+- Shares wiresocks network namespace
+- Enabled via `--profile attacker`
+
+### Sharing the Network Namespace
+
+Any container can use the wiresocks setup with:
+
+```yaml
+services:
+  my-service:
+    image: my-image
+    network_mode: container:wiresocks
+    depends_on:
+      coredns:
+        condition: service_healthy
 ```
 
-The `TUN_INCLUDED_ROUTES` may be comma seperated for multiple ranges.
-
-The container will start tun2socks and configure routes to forward traffic of the routes provided in `TUN_INCLUDED_ROUTES` through the created TUN interface.
-
-### Socksing other dockers
-
-You can use the `--net container:wiresocks` option with other docker containers to get them to share the same network namespace as the wiresocks docker. This includes the setup routes as well as access to the TUN interface. This essentially means you can tunnel arbitary dockers using tun2socks with this option. In the docker-compose we use it for WireGuard so that Windows/MacOS just need a WireGuard config and they can have their traffic transparently proxied.
+This gives the container:
+- Access to the TUN interface and routes
+- DNS resolution via CoreDNS
+- Transparent SOCKS proxying for `TARGET_ROUTES`
 
 ## Other
 

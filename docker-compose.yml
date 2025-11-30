@@ -1,12 +1,17 @@
 ---
-version: '3.9'
-services:
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+    compress: "true"
 
+services:
   wiresocks:
-    image: ghcr.io/sensepost/wiresocks:latest
     build:
-      dockerfile: Dockerfile
+      context: docker/wiresocks
     container_name: wiresocks
+    logging: *default-logging
     mem_limit: 1gb
     memswap_limit: 2gb
     mem_reservation: 512m
@@ -16,67 +21,108 @@ services:
       - /dev/net/tun:/dev/net/tun
     environment:
       - LOGLEVEL=${LOGLEVEL:-info}
-      - TUN=tun0
-      - ADDR=198.18.0.1/15
-      - MTU=9000
-
-      # What we care about:
+      - TUN=${TUN:-tun0}
+      - ADDR=${ADDR:-198.18.0.1/16}
+      - MTU=${MTU:-9000}
       - PROXY=${PROXY_ADDRESS}
+      - CLONE_MAIN=${CLONE_MAIN:-0}
       - TUN_INCLUDED_ROUTES=${TARGET_ROUTES}
-
-      # optional options avaliable with tun2socks
-      #- STATS=:8080
-      - RESTAPI=
-      - TCP_SNDBUF=
-      - TCP_RCVBUF=
-      - TCP_AUTO_TUNING=1
-      - UDP_TIMEOUT=
-      - EXTRA_COMMANDS=
+      - TUN_EXCLUDED_ROUTES=${TUN_EXCLUDED_ROUTES:-}
+      # Optional tun2socks options (set in .env to use)
+      - RESTAPI=${RESTAPI:-}
+      - TCP_SNDBUF=${TCP_SNDBUF:-}
+      - TCP_RCVBUF=${TCP_RCVBUF:-}
+      - TCP_AUTO_TUNING=${TCP_AUTO_TUNING:-1}
+      - UDP_TIMEOUT=${UDP_TIMEOUT:-}
+      - MULTICAST_GROUPS=${MULTICAST_GROUPS:-}
+      - EXTRA_COMMANDS=${EXTRA_COMMANDS:-}
     networks:
       - wiresocks
     extra_hosts:
-      # So you can easily reference your host docker interface for the docker network
       - host.docker.internal:host-gateway
     sysctls:
       - net.ipv4.ip_forward=1
       - net.ipv4.conf.all.src_valid_mark=1
     ports:
-      # Because we are going to use this containers network for wireguard we have to port forward here
-      - ${WG_UDP_PORT}:${WG_UDP_PORT}/udp
+      - ${WG_UDP_PORT:-51820}:${WG_UDP_PORT:-51820}/udp
+    healthcheck:
+      test: ["CMD", "ip", "link", "show", "tun0"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+
+  coredns:
+    build:
+      context: docker/coredns
+    container_name: coredns
+    logging: *default-logging
+    depends_on:
+      wiresocks:
+        condition: service_healthy
+    environment:
+      - DNS_MAP=${DNS_MAP}
+    network_mode: container:wiresocks
+    healthcheck:
+      test: ["CMD", "nc", "-zv", "127.0.0.1", "53"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
     restart: unless-stopped
 
   wireguard:
-    image: lscr.io/linuxserver/wireguard
+    image: lscr.io/linuxserver/wireguard:latest
     container_name: wireguard
+    logging: *default-logging
     depends_on:
-      - wiresocks
+      coredns:
+        condition: service_healthy
     cap_add:
       - NET_ADMIN
       - SYS_MODULE
-    env_file:
-      - .env
     environment:
-      - PUID=1000
-      - PGID=1000
-      - TZ=Europe/London
-      - SERVERPORT=${WG_UDP_PORT}
-      # These are just settings that get populated into the client configs, you can edit the config after creation
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-UTC}
+      - SERVERPORT=${WG_UDP_PORT:-51820}
       - SERVERURL=${WG_HOST}
-      - PEERS=${WG_PEERS}
-      - INTERNAL_SUBNET=10.13.13.0
-      - ALLOWEDIPS=10.13.13.0/24,${TARGET_ROUTES}
-      - TARGET_ROOT_DOMAINS=${TARGET_ROOT_DOMAINS}
+      - PEERS=${WG_PEERS:-1}
+      - INTERNAL_SUBNET=${WG_INTERNAL_SUBNET:-198.19.0.0}
+      - ALLOWEDIPS=${WG_INTERNAL_SUBNET:-198.19.0.0}/24,${TARGET_ROUTES}
+      - USE_COREDNS=false
     volumes:
-      # this is where the wireguard peer configs will live
       - ./config:/config
       - /lib/modules:/lib/modules
-      #
-      - ./init.d:/custom-cont-init.d:ro
-      #- ./coredns:/config/coredns
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
     network_mode: container:wiresocks
+    healthcheck:
+      test: ["CMD", "wg", "show"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
     restart: unless-stopped
+    profiles:
+      - wireguard
+
+  attacker:
+    build:
+      context: docker/attacker
+    container_name: attacker
+    logging: *default-logging
+    depends_on:
+      coredns:
+        condition: service_healthy
+    cap_add:
+      - NET_ADMIN
+      # - SYS_ADMIN
+    network_mode: container:wiresocks
+    stdin_open: true
+    tty: true
+    command: ["sleep", "infinity"]
+    restart: unless-stopped
+    profiles:
+      - attacker
 
 networks:
   wiresocks:
