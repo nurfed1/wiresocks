@@ -47,9 +47,10 @@ services:
       - ${WG_UDP_PORT:-51820}:${WG_UDP_PORT:-51820}/udp
     healthcheck:
       test: ["CMD", "ip", "link", "show", "tun0"]
-      interval: 30s
-      timeout: 10s
+      interval: 5s
+      timeout: 5s
       retries: 3
+      start_period: 5s
     restart: unless-stopped
 
   coredns:
@@ -65,9 +66,10 @@ services:
     network_mode: container:wiresocks
     healthcheck:
       test: ["CMD", "nc", "-zv", "127.0.0.1", "53"]
-      interval: 30s
-      timeout: 10s
+      interval: 5s
+      timeout: 5s
       retries: 3
+      start_period: 5s
     restart: unless-stopped
 
   wireguard:
@@ -79,7 +81,7 @@ services:
         condition: service_healthy
     cap_add:
       - NET_ADMIN
-      - SYS_MODULE
+      # - SYS_MODULE  # Uncomment if WireGuard module not loaded on host (modprobe wireguard). Warning: significant security risk
     environment:
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
@@ -92,15 +94,16 @@ services:
       - USE_COREDNS=false
     volumes:
       - ./config:/config
-      - /lib/modules:/lib/modules
+      # - /lib/modules:/lib/modules  # Only needed with SYS_MODULE capability
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
     network_mode: container:wiresocks
     healthcheck:
       test: ["CMD", "wg", "show"]
-      interval: 30s
-      timeout: 10s
+      interval: 5s
+      timeout: 5s
       retries: 3
+      start_period: 10s
     restart: unless-stopped
     profiles:
       - wireguard
@@ -109,17 +112,17 @@ services:
     build:
       context: docker/attacker
     container_name: attacker
+    hostname: attacker
     logging: *default-logging
     depends_on:
       coredns:
         condition: service_healthy
     cap_add:
       - NET_ADMIN
-      # - SYS_ADMIN
-    network_mode: container:wiresocks
+    networks:
+      - wiresocks
     stdin_open: true
     tty: true
-    command: ["sleep", "infinity"]
     restart: unless-stopped
     profiles:
       - attacker

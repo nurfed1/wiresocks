@@ -16,13 +16,17 @@ WORKDIR /tools
 # cd BloodHound.py
 # git switch bloodhound-ce
 # pip install .
+run pipx ensurepath
 RUN pipx install git+https://github.com/dirkjanm/BloodHound.py.git@bloodhound-ce
 RUN pipx install git+https://github.com/ly4k/Certipy
 RUN pipx install git+https://github.com/fortra/impacket
 
-RUN mkdir /work 
+RUN mkdir /work
 WORKDIR /work
 
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
 
-# ENTRYPOINT ["/entrypoint.sh"]
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["sleep", "infinity"]
 
